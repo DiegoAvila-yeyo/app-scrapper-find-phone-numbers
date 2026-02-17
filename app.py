@@ -4,6 +4,9 @@ import time
 import glob
 import os
 from selenium import webdriver
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.common.exceptions import TimeoutException
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
@@ -64,9 +67,9 @@ def ejecutar_scraper(negocio, lugar, target_results, memoria_existente):
     chrome_options.add_argument("--no-sandbox")
     chrome_options.add_argument("--disable-dev-shm-usage")
     chrome_options.add_argument("--disable-gpu")
+    chrome_options.add_argument("--window-size=1920,1080") # Tamaño de pantalla grande para ver todo
     
-    # ESTO ES LO QUE SOLUCIONA TU ERROR:
-    # Le decimos exactamente dónde está el navegador en el servidor de Streamlit
+    # RUTA DEL DRIVER EN LA NUBE
     chrome_options.binary_location = "/usr/bin/chromium"
     
     valid_leads = []
@@ -74,33 +77,60 @@ def ejecutar_scraper(negocio, lugar, target_results, memoria_existente):
     barra_progreso = st.progress(0)
     log_box = st.expander("Ver detalles del proceso (Log)", expanded=True)
 
+    driver = None
     try:
-        # Ya no usamos ChromeDriverManager().install(), usamos el driver del sistema
         service = Service("/usr/bin/chromedriver")
         driver = webdriver.Chrome(service=service, options=chrome_options)
+        wait = WebDriverWait(driver, 20) # Esperará máximo 20 segundos a que aparezcan las cosas
 
         with log_box:
             st.write(f"🌐 Navegando a Google Maps buscando: {negocio} en {lugar}...")
 
-        while len(valid_leads) < target_results:
-            # Scroll
-            panel = driver.find_element(By.XPATH, "//div[@role='feed']")
-            panel.send_keys(Keys.END)
+        url = f"https://www.google.com/maps/search/{negocio}+en+{lugar}".replace(" ", "+")
+        driver.get(url)
+        
+        # --- 1. INTENTO DE CERRAR COOKIES (Común en servidores) ---
+        try:
+            # Busca botones que digan "Aceptar todo" o "Reject all" por si acaso
+            boton_cookies = wait.until(EC.element_to_be_clickable((By.XPATH, "//button[contains(@aria-label, 'Accept all') or contains(@aria-label, 'Aceptar todo')]")))
+            boton_cookies.click()
+            st.toast("🍪 Cookies aceptadas automáticamente.")
             time.sleep(2)
+        except:
+            # Si no hay cookies, seguimos sin problema
+            pass
+
+        # --- 2. ESPERAR A QUE CARGUE EL PANEL LATERAL ---
+        try:
+            # Aquí es donde fallaba antes. Ahora espera hasta 20 seg a que aparezca.
+            panel = wait.until(EC.presence_of_element_located((By.XPATH, "//div[@role='feed']")))
+        except TimeoutException:
+            st.error("⏳ El panel de resultados tardó mucho en cargar o Google bloqueó la vista.")
+            # Intentamos tomar una captura de pantalla oculta para debug si falla
+            # driver.save_screenshot("debug_error.png") 
+            driver.quit()
+            return None
+
+        while len(valid_leads) < target_results:
+            # Scroll usando el panel que ya encontramos
+            panel.send_keys(Keys.END)
+            time.sleep(3) # Espera breve para que carguen los nuevos items
 
             all_elements = driver.find_elements(By.CLASS_NAME, "hfpxzc")
             
-            # FILTRO INTELIGENTE: Aquí revisamos la memoria
             new_candidates = []
             for el in all_elements:
                 link = el.get_attribute("href")
                 nombre = el.get_attribute("aria-label")
                 
-                if link not in memoria_existente and link not in [x['Link'] for x in valid_leads]:
+                if link and link not in memoria_existente and link not in [x['Link'] for x in valid_leads]:
                     new_candidates.append({"link": link, "name": nombre})
 
             if not new_candidates:
                 status_text.warning("🔄 Bajando más para encontrar locales nuevos...")
+                # Si llevamos muchos intentos sin nuevos, rompemos el ciclo para no quedarnos infinitos
+                if len(all_elements) > 100: 
+                    break
                 continue
 
             # Procesar candidatos
@@ -109,20 +139,20 @@ def ejecutar_scraper(negocio, lugar, target_results, memoria_existente):
             for candidate in new_candidates:
                 if len(valid_leads) >= target_results: break
                 
-                # Agregamos a memoria temporal para no repetirlo en esta misma ejecución
                 memoria_existente.add(candidate['link'])
                 status_text.info(f"🔎 Analizando: **{candidate['name']}**")
 
+                # Abrir en nueva pestaña
                 driver.execute_script("window.open(arguments[0]);", candidate['link'])
                 driver.switch_to.window(driver.window_handles[1])
-                time.sleep(3) # Tiempo de espera para carga
-
+                
                 try:
-                    # Buscar teléfono
-                    tel_el = driver.find_element(By.XPATH, "//button[starts-with(@data-item-id, 'phone:tel:')]")
+                    # Esperamos a que cargue el botón de teléfono (máx 5 seg por local)
+                    wait_local = WebDriverWait(driver, 5)
+                    tel_el = wait_local.until(EC.presence_of_element_located((By.XPATH, "//button[starts-with(@data-item-id, 'phone:tel:')]")))
                     phone = tel_el.text
                     
-                    # Chequeo de Huérfano Digital
+                    # Chequeo de Web
                     try:
                         driver.find_element(By.XPATH, "//a[@data-item-id='authority']")
                         prioridad = "Baja (Tiene Web)"
@@ -138,19 +168,16 @@ def ejecutar_scraper(negocio, lugar, target_results, memoria_existente):
                         "Link": candidate['link'],
                         "Fecha": time.strftime('%Y-%m-%d')
                     }
-                    
                     valid_leads.append(nuevo_lead)
                     
-                    # Escribir en el Log visual
                     with log_box:
                         st.text(f"{emoji} {candidate['name']} -> {phone}")
 
-                    # Actualizar barra
                     progreso = len(valid_leads) / target_results
                     barra_progreso.progress(min(progreso, 1.0))
 
                 except:
-                    # Si no tiene teléfono, lo ignoramos y seguimos
+                    # Si falla el wait del teléfono, asumimos que no tiene
                     pass
 
                 driver.close()
@@ -161,7 +188,7 @@ def ejecutar_scraper(negocio, lugar, target_results, memoria_existente):
 
     except Exception as e:
         st.error(f"❌ Ocurrió un error en el proceso: {e}")
-        if 'driver' in locals(): driver.quit()
+        if driver: driver.quit()
         return None
 
 # --- INTERFAZ DE USUARIO (SIDEBAR Y MAIN) ---
